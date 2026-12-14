@@ -15,9 +15,9 @@ Applicazione FastAPI + Jinja che:
 - Python 3.10+
 - [Ollama](https://ollama.com/) in esecuzione locale
 - OpenAI API key
-- Per scaricare video, installa [FFmpeg](https://ffmpeg.org/download.html) e
-  [Deno](https://deno.com/) sul server e rendili disponibili nel `PATH` di
-  Uvicorn. `requirements.txt` include [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+- Per scaricare video, installa [FFmpeg](https://ffmpeg.org/download.html) nel
+  `PATH` di Uvicorn. `requirements.txt` include [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+  e [Deno](https://deno.com/) nello stesso ambiente Python del servizio.
 
 ## Setup
 
@@ -58,6 +58,10 @@ Con `url` nei query params, la pagina viene renderizzata subito (form + preview 
 - `OPENAI_MODEL` 
 - `YOUTUBE_API_KEY` chiave server-side per leggere i commenti tramite YouTube Data API v3
 - `SITE_URL` per canonical/meta URL
+- `PROXY_IP` e `PROXY_PORT` per il proxy HTTPS usato dalle trascrizioni e da
+  yt-dlp per recuperare i formati e gli URL delle tracce. Per autenticare il
+  proxy imposta anche `PROXY_USER` e `PROXY_PWD`. FFmpeg legge gli URL delle
+  tracce direttamente. Le credenziali restano sul server.
 - `FOLDER` root da cui leggere i prompt in `app/static/prompts/`
 
 ## Prompt Modes
@@ -202,6 +206,12 @@ gestisce il salvataggio sul dispositivo.
 
 Lo stato è in memoria e scade 30 secondi dopo la fine del trasferimento.
 Con più processi, instrada le due richieste allo stesso worker.
+
+Se YouTube richiede una verifica di accesso, la selezione della qualità e
+il download possono fallire prima che FFmpeg riceva le tracce. Per verificare
+il servizio usa lo stesso ambiente di Uvicorn e prova
+`GET /api/video/{video_id}/qualities`. La sola esecuzione di
+`python -m yt_dlp -F` non carica la configurazione proxy dal file `.env` di Sumo.
 
 ## Download transcript `.txt` (UI web)
 

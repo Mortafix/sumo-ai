@@ -52,7 +52,7 @@
                         </button>
                     </div>
                     <div id="quality-error" hidden>
-                        Elenco qualità non disponibile.
+                        <span id="quality-error-detail"></span>
                         <button type="button" id="retry-qualities">Riprova</button>
                     </div>
                     <div class="download-progress" id="video-download-progress" aria-live="off" hidden>
@@ -284,6 +284,7 @@
         const downloadButton = document.getElementById("video-download");
         const qualitySelect = document.getElementById("video-quality");
         const qualityError = document.getElementById("quality-error");
+        const qualityErrorDetail = document.getElementById("quality-error-detail");
         const downloadError = document.getElementById("video-download-error");
         const downloadProgress = document.getElementById("video-download-progress");
         const downloadBar = document.getElementById("download-bar");
@@ -367,6 +368,8 @@
         const loadQualities = async (videoId) => {
             qualityRequest?.abort();
             qualityError.hidden = true;
+            qualityErrorDetail.textContent = "Elenco qualità non disponibile.";
+            downloadError.hidden = true;
             qualitySelect.disabled = true;
             qualitySelect.replaceChildren(new Option("Massima", ""));
             if (!videoId) {
@@ -379,15 +382,16 @@
             qualitySelect.setAttribute("aria-busy", "true");
             try {
                 const response = await fetch(`/api/video/${videoId}/qualities`, { signal: controller.signal });
-                if (!response.ok) {
-                    throw new Error();
-                }
-                const { qualities } = await response.json();
+                const { qualities, detail } = await response.json();
                 if (controller.signal.aborted) {
                     return;
                 }
-                if (!qualities.length) {
-                    throw new Error();
+                if (!response.ok || !qualities?.length) {
+                    if (typeof detail === "string") {
+                        qualityErrorDetail.textContent = detail;
+                    }
+                    qualityError.hidden = false;
+                    return;
                 }
                 qualitySelect.options[0].text = `${qualities[0]}p (max)`;
                 for (const quality of qualities.slice(1)) {
@@ -465,7 +469,7 @@
                 qualitySelect.disabled = qualitySelect.length < 2;
                 downloadButton.classList.remove("is-busy");
                 downloadError.textContent = error;
-                downloadError.hidden = !error;
+                downloadError.hidden = !error || (!qualityError.hidden && qualityErrorDetail.textContent === error);
                 downloadProgress.hidden = Boolean(error);
             };
             const lostProgress = () => finish("Avanzamento non disponibile. Controlla i download del browser.");

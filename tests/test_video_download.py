@@ -10,7 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from yt_dlp import YoutubeDL
 
 from app.main import app, video_downloads, video_progress
-from app.services.video_service import VideoProgress, stream_video
+from app.services.video_service import VideoProgress, _yt_dlp_env, stream_video
 
 
 class VideoDownloadTests(unittest.IsolatedAsyncioTestCase):
@@ -80,6 +80,51 @@ class VideoDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.process.stdout.feed_eof()
         response = await self.client.get("/video/YE7VzlLtp-4.mp4")
         self.assertEqual(response.status_code, 200)
+
+    async def test_quality_and_download_share_proxy_without_credentials_in_argv(self):
+        config = {
+            "PROXY_IP": "proxy.example.com", "PROXY_PORT": "443",
+            "PROXY_USER": "my:user", "PROXY_PWD": "a@secret/password",
+        }
+        proxy = "https://my%3Auser:a%40secret%2Fpassword@proxy.example.com:443"
+        self.process.stdout.feed_data(b"\x00\x00\x00\x18ftypisom")
+        self.process.stdout.feed_eof()
+        with patch.dict(os.environ, config), patch("app.services.video_service.subprocess.run") as probe:
+            probe.return_value.stdout = b"[]"
+            await self.client.get("/api/video/YE7VzlLtp-4/qualities")
+            await self.client.get("/video/YE7VzlLtp-4.mp4?quality=480")
+            for command in (probe, self.spawn):
+                self.assertEqual(command.call_args.kwargs["env"]["https_proxy"], proxy)
+                self.assertNotIn("secret", str(command.call_args.args))
+            self.assertNotEqual(os.getenv("https_proxy"), proxy)
+
+    def test_without_config_keeps_default_network_settings(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(_yt_dlp_env())
+
+    async def test_verification_error_reaches_menu_download_and_progress_safely(self):
+        stderr = (
+            b"ERROR: [youtube] YE7VzlLtp-4: Sign in to confirm you're not a bot. "
+            b"https://user:secret@example.com/video?token=private\n"
+        )
+        failure = subprocess.CalledProcessError(1, ["yt-dlp"], stderr=stderr)
+        with self.assertLogs("app.services.video_service", level="WARNING") as logs:
+            with patch("app.services.video_service.subprocess.run", side_effect=failure):
+                choices = await self.client.get("/api/video/YE7VzlLtp-4/qualities")
+            self.process.stdout.feed_eof()
+            self.process.stderr = asyncio.StreamReader()
+            self.process.stderr.feed_data(stderr)
+            self.process.stderr.feed_eof()
+            video = await self.client.get("/video/YE7VzlLtp-4.mp4?quality=480&ticket=8")
+        status = await self.client.get("/api/video/progress/8")
+        self.assertEqual(choices.status_code, 503)
+        self.assertEqual(video.status_code, 503)
+        self.assertIn("verifica di accesso", video.text)
+        self.assertEqual(choices.json()["detail"], video.text)
+        self.assertEqual(status.json()["error"], video.text)
+        for output in (choices.text, video.text, status.text, *logs.output):
+            self.assertNotIn("secret", output)
+            self.assertNotIn("token=", output)
 
     async def test_quality_parameter_selects_exact_short_side_and_audio(self):
         self.process.stdout.feed_data(b"\x00\x00\x00\x18ftypisom")

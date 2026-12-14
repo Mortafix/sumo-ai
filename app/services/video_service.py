@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import shutil
 import signal
@@ -12,6 +13,9 @@ from functools import lru_cache
 
 import anyio
 
+from app.services.youtube_proxy import youtube_proxy_url
+
+logger = logging.getLogger(__name__)
 _downloads = asyncio.BoundedSemaphore(4)
 _quality_lookups = asyncio.BoundedSemaphore(3)
 _READ_TIMEOUT = 45
@@ -27,6 +31,32 @@ class VideoDownloadError(Exception):
     pass
 
 
+def _yt_dlp_env() -> dict[str, str] | None:
+    proxy = youtube_proxy_url()
+    if not proxy:
+        return None
+    # Keep proxy credentials out of argv and leave other application requests alone.
+    return {**os.environ, "https_proxy": proxy, "HTTPS_PROXY": proxy}
+
+
+def _extractor_error(stderr: bytes) -> str | None:
+    # Never forward raw stderr: it can contain signed media URLs or credentials.
+    message = stderr.lower()
+    if b"sign in to confirm" in message or b"login required" in message:
+        return "YouTube richiede una verifica di accesso per questo video sul server."
+    if b"no module named yt_dlp" in message:
+        return "yt-dlp non è installato nell'ambiente Python del server."
+    if b"proxyerror" in message or b"proxy authentication" in message:
+        return "Impossibile collegarsi al proxy YouTube del server."
+    if b"private video" in message:
+        return "Il video è privato."
+    if b"http error 429" in message:
+        return "YouTube ha limitato le richieste. Riprova più tardi."
+    if b"http error 403" in message:
+        return "YouTube ha negato l'accesso al video."
+    return None
+
+
 async def video_qualities(video_id: str) -> list[int]:
     if _quality_lookups.locked():
         raise VideoDownloadError("Qualità video non disponibili. Riprova tra poco.")
@@ -38,11 +68,15 @@ async def video_qualities(video_id: str) -> list[int]:
                 [*_YT_DLP, "--simulate", "--print",
                  "%(formats.:.{width,height,vcodec,acodec,has_drm})j",
                  f"https://www.youtube.com/watch?v={video_id}"],
-                capture_output=True, timeout=20, check=True,
+                capture_output=True, timeout=20, check=True, env=_yt_dlp_env(),
             )
             formats = json.loads(result.stdout)
             if not isinstance(formats, list):
                 raise ValueError("Invalid format list")
+        except subprocess.CalledProcessError as exc:
+            detail = _extractor_error(exc.stderr or b"") or "Impossibile leggere le qualità del video."
+            logger.warning("video_qualities video_id=%s exit=%s detail=%s", video_id, exc.returncode, detail)
+            raise VideoDownloadError(detail) from exc
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             raise VideoDownloadError("Impossibile leggere le qualità del video.") from exc
 
@@ -79,9 +113,10 @@ class VideoProgress:
     bytes_sent: int = 0
     error: str | None = None
 
-    async def read_metadata(self, stderr: asyncio.StreamReader) -> None:
+    async def read_metadata(self, stderr: asyncio.StreamReader) -> str | None:
         # yt-dlp sends --print to stderr when the MP4 itself goes to stdout.
         duration = 0.0
+        failure = None
         async for line in stderr:
             if line.startswith(b"SUMO "):
                 fields = line.split()
@@ -98,6 +133,9 @@ class VideoProgress:
                     # The muxer can reach the end before the final bytes are sent.
                     percent = min(99, int(seconds / duration * 100))
                     self.percent = max(self.percent or 0, percent)
+            elif line.startswith(b"ERROR:") or b"No module named yt_dlp" in line:
+                failure = _extractor_error(line) or failure
+        return failure
 
 
 @lru_cache(maxsize=1)
@@ -137,6 +175,7 @@ async def stream_video(
             "--downloader-args",
             "ffmpeg_o:-progress pipe:2 -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof",
             "--output", "-", f"https://www.youtube.com/watch?v={video_id}",
+            env=_yt_dlp_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -150,6 +189,11 @@ async def stream_video(
             except asyncio.TimeoutError as exc:
                 raise VideoDownloadError("YouTube non risponde. Riprova tra poco.") from exc
             except asyncio.IncompleteReadError:
+                # The child can close stdout before we receive its final error on stderr.
+                failure = await metadata
+                if failure:
+                    logger.warning("video_download video_id=%s detail=%s", video_id, failure)
+                    raise VideoDownloadError(failure)
                 header = b""
             if header[4:] != b"ftyp":
                 if quality is not None:

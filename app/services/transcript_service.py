@@ -1,7 +1,7 @@
-from os import getenv
 from re import compile
 from urllib.parse import parse_qs, urlparse
 
+from app.services.youtube_proxy import youtube_proxy_url
 from dotenv import load_dotenv
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api.proxies import GenericProxyConfig
@@ -52,12 +52,9 @@ def extract_video_id(url_or_id: str) -> str:
 def fetch_transcript(url_or_id: str) -> dict:
     video_id = extract_video_id(url_or_id)
     try:
-        proxy_url = (
-            f"https://{getenv('PROXY_USER')}:{getenv('PROXY_PWD')}"
-            f"@{getenv('PROXY_IP')}:{getenv('PROXY_PORT')}"
-        )
+        proxy_url = youtube_proxy_url()
         yt_api = YouTubeTranscriptApi(
-            proxy_config=GenericProxyConfig(https_url=proxy_url)
+            proxy_config=GenericProxyConfig(https_url=proxy_url) if proxy_url else None
         )
         transcript = yt_api.fetch(video_id, languages=["it", "en"])
     except Exception as exc:
