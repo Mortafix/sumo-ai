@@ -58,10 +58,13 @@ Con `url` nei query params, la pagina viene renderizzata subito (form + preview 
 - `OPENAI_MODEL` 
 - `YOUTUBE_API_KEY` chiave server-side per leggere i commenti tramite YouTube Data API v3
 - `SITE_URL` per canonical/meta URL
-- `PROXY_IP` e `PROXY_PORT` per il proxy HTTPS usato dalle trascrizioni e da
-  yt-dlp per recuperare i formati e gli URL delle tracce. Per autenticare il
-  proxy imposta anche `PROXY_USER` e `PROXY_PWD`. FFmpeg legge gli URL delle
-  tracce direttamente. Le credenziali restano sul server.
+- `PROXY_IP` e `PROXY_PORT` configurano il proxy HTTPS per trascrizioni,
+  elenco delle qualità e download delle tracce audio e video. Per autenticare
+  il proxy imposta anche `PROXY_USER` e `PROXY_PWD`. Durante ogni download
+  l'app apre una porta temporanea su `127.0.0.1` per FFmpeg e inoltra solo
+  connessioni a `*.googlevideo.com:443` attraverso il proxy HTTPS. Non serve
+  aprire porte pubbliche. Se il proxy configurato è irraggiungibile, il download
+  si interrompe senza tentare una connessione diretta.
 - `FOLDER` root da cui leggere i prompt in `app/static/prompts/`
 
 ## Prompt Modes

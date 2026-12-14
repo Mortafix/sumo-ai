@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from unittest.mock import AsyncMock, Mock, patch
 
 from httpx import ASGITransport, AsyncClient
@@ -20,8 +20,9 @@ class VideoDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.aclose)
         mocks = ExitStack()
         self.addCleanup(mocks.close)
+        mocks.enter_context(patch.dict(os.environ, {"PROXY_IP": "", "PROXY_PORT": ""}))
         self.ffmpeg = mocks.enter_context(patch("shutil.which", return_value="ffmpeg"))
-        mocks.enter_context(patch("app.services.video_service._ffmpeg_input_args", return_value=()))
+        mocks.enter_context(patch("app.services.video_service._ffmpeg_input_args", return_value=""))
         self.spawn = mocks.enter_context(patch("asyncio.create_subprocess_exec"))
         self.process = Mock(
             stdout=asyncio.StreamReader(), stderr=asyncio.StreamReader(),
@@ -52,6 +53,7 @@ class VideoDownloadTests(unittest.IsolatedAsyncioTestCase):
         args = self.spawn.call_args.args
         self.assertEqual(args[-1], "https://www.youtube.com/watch?v=YE7VzlLtp-4")
         self.assertIn("--no-playlist", args)
+        self.assertNotIn("-http_proxy", " ".join(args))
         self.assertIn("--format-sort-force", args)
         self.assertTrue(args[args.index("--format-sort") + 1].startswith("res,fps"))
         self.assertNotIn("avc1", args[args.index("--format") + 1])
@@ -85,18 +87,48 @@ class VideoDownloadTests(unittest.IsolatedAsyncioTestCase):
         config = {
             "PROXY_IP": "proxy.example.com", "PROXY_PORT": "443",
             "PROXY_USER": "my:user", "PROXY_PWD": "a@secret/password",
+            "NO_PROXY": "*", "no_proxy": ".googlevideo.com",
         }
         proxy = "https://my%3Auser:a%40secret%2Fpassword@proxy.example.com:443"
+        server = Mock(wait_closed=AsyncMock(), sockets=[Mock()])
+        server.sockets[0].getsockname.return_value = ("127.0.0.1", 12345)
         self.process.stdout.feed_data(b"\x00\x00\x00\x18ftypisom")
         self.process.stdout.feed_eof()
-        with patch.dict(os.environ, config), patch("app.services.video_service.subprocess.run") as probe:
+        with (
+            patch.dict(os.environ, config),
+            patch("app.services.video_service.subprocess.run") as probe,
+            patch("asyncio.start_server", return_value=server) as listen,
+        ):
             probe.return_value.stdout = b"[]"
             await self.client.get("/api/video/YE7VzlLtp-4/qualities")
+            listen.assert_not_called()
             await self.client.get("/video/YE7VzlLtp-4.mp4?quality=480")
             for command in (probe, self.spawn):
-                self.assertEqual(command.call_args.kwargs["env"]["https_proxy"], proxy)
+                env = command.call_args.kwargs["env"]
+                self.assertEqual(env["https_proxy"], proxy)
+                self.assertEqual(env["HTTPS_PROXY"], proxy)
+                self.assertEqual(env["no_proxy"], "")
+                self.assertEqual(env["NO_PROXY"], "")
                 self.assertNotIn("secret", str(command.call_args.args))
+            self.assertEqual(listen.await_args.args[1:], ("127.0.0.1", 0))
+            local = "http://127.0.0.1:12345"
+            env = self.spawn.call_args.kwargs["env"]
+            self.assertEqual(env["http_proxy"], local)
+            self.assertEqual(env["HTTP_PROXY"], local)
+            self.assertIn(f"ffmpeg_i:-http_proxy {local}", self.spawn.call_args.args)
+            server.close.assert_called_once()
+            server.wait_closed.assert_awaited_once()
             self.assertNotEqual(os.getenv("https_proxy"), proxy)
+
+    async def test_unreachable_media_after_selection_is_not_a_missing_quality(self):
+        self.process.stdout.feed_eof()
+        with patch("app.services.video_service.ffmpeg_proxy", return_value=nullcontext("http://127.0.0.1:12345")):
+            response = await self.client.get("/video/YE7VzlLtp-4.mp4?quality=2160&ticket=9")
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("download tramite proxy", response.text)
+        status = await self.client.get("/api/video/progress/9")
+        self.assertEqual(status.json()["error"], response.text)
+        self.assertEqual(status.json()["bytes_sent"], 0)
 
     def test_without_config_keeps_default_network_settings(self):
         with patch.dict(os.environ, {}, clear=True):

@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import anyio
 
-from app.services.youtube_proxy import youtube_proxy_url
+from app.services.youtube_proxy import ffmpeg_proxy, youtube_proxy_url
 
 logger = logging.getLogger(__name__)
 _downloads = asyncio.BoundedSemaphore(4)
@@ -31,12 +31,19 @@ class VideoDownloadError(Exception):
     pass
 
 
-def _yt_dlp_env() -> dict[str, str] | None:
+def _yt_dlp_env(media_proxy: str | None = None) -> dict[str, str] | None:
     proxy = youtube_proxy_url()
     if not proxy:
         return None
     # Keep proxy credentials out of argv and leave other application requests alone.
-    return {**os.environ, "https_proxy": proxy, "HTTPS_PROXY": proxy}
+    env = {
+        **os.environ, "https_proxy": proxy, "HTTPS_PROXY": proxy,
+        "no_proxy": "", "NO_PROXY": "",
+    }
+    if media_proxy:
+        # FFmpeg uses http_proxy even for HTTPS inputs and their redirects.
+        env.update(http_proxy=media_proxy, HTTP_PROXY=media_proxy)
+    return env
 
 
 def _extractor_error(stderr: bytes) -> str | None:
@@ -139,7 +146,7 @@ class VideoProgress:
 
 
 @lru_cache(maxsize=1)
-def _ffmpeg_input_args(executable: str) -> tuple[str, ...]:
+def _ffmpeg_input_args(executable: str) -> str:
     # Bounded HTTP requests speed up long downloads on FFmpeg builds that support them.
     try:
         info = subprocess.run(
@@ -147,10 +154,10 @@ def _ffmpeg_input_args(executable: str) -> tuple[str, ...]:
             capture_output=True, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return ()
+        return ""
     if b"-request_size " in info.stdout:
-        return ("--downloader-args", "ffmpeg_i:-request_size 8388608 -multiple_requests 1")
-    return ()
+        return "-request_size 8388608 -multiple_requests 1"
+    return ""
 
 
 async def stream_video(
@@ -162,8 +169,11 @@ async def stream_video(
     if _downloads.locked():
         raise VideoDownloadError("Troppi download in corso. Riprova tra poco.")
 
-    async with _downloads:
-        input_args = await asyncio.to_thread(_ffmpeg_input_args, ffmpeg)
+    async with _downloads, ffmpeg_proxy(youtube_proxy_url()) as media_proxy:
+        options = await asyncio.to_thread(_ffmpeg_input_args, ffmpeg)
+        if media_proxy:
+            options = f"-http_proxy {media_proxy} {options}".rstrip()
+        input_args = ("--downloader-args", f"ffmpeg_i:{options}") if options else ()
         process = await asyncio.create_subprocess_exec(
             *_YT_DLP,
             "--format-sort-force", "--format-sort", "res,fps,hdr:12",
@@ -175,7 +185,7 @@ async def stream_video(
             "--downloader-args",
             "ffmpeg_o:-progress pipe:2 -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof",
             "--output", "-", f"https://www.youtube.com/watch?v={video_id}",
-            env=_yt_dlp_env(),
+            env=_yt_dlp_env(media_proxy),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -196,6 +206,10 @@ async def stream_video(
                     raise VideoDownloadError(failure)
                 header = b""
             if header[4:] != b"ftyp":
+                if media_proxy and progress.resolution:
+                    raise VideoDownloadError(
+                        "Qualità individuata, ma il download tramite proxy non è partito."
+                    )
                 if quality is not None:
                     raise VideoDownloadError(
                         f"Download a {quality}p non disponibile. Prova un'altra qualità."
