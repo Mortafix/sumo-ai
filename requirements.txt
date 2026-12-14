@@ -1,7 +1,7 @@
 annotated-doc==0.0.4
 annotated-types==0.7.0
 anyio==4.12.1
-certifi==2026.1.4
+certifi==2026.11.20
 charset-normalizer==3.4.4
 click==8.3.1
 defusedxml==0.7.1
@@ -28,3 +28,5 @@ uvloop==0.22.1
 watchfiles==1.1.1
 websockets==16.0
 youtube-transcript-api==1.2.4
+yt-dlp[default]==2026.8.19; python_version < "3.11"
+yt-dlp[default]==2026.12.12; python_version >= "3.11"

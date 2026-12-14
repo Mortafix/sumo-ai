@@ -1,7 +1,10 @@
+import asyncio
 import html
 import json
 import logging
 import re
+from contextlib import aclosing
+from dataclasses import asdict
 from os import getenv
 from time import perf_counter
 from typing import Literal
@@ -19,10 +22,12 @@ from app.services.summarizer_service import (SummarizerError,
                                              stream_answer_about_transcript,
                                              stream_summarize_text,
                                              summarize_text)
-from app.services.transcript_service import (InvalidYouTubeUrlError,
+from app.services.transcript_service import (VIDEO_ID_RE, InvalidYouTubeUrlError,
                                              TranscriptError, extract_video_id,
                                              fetch_transcript)
-from fastapi import FastAPI, Form, HTTPException, Request
+from app.services.video_service import (VideoDownloadError, VideoProgress,
+                                        stream_video, video_qualities)
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -48,6 +53,7 @@ summary_cache = InMemoryTTLCache()
 comments_analysis_cache = InMemoryCommentsAnalysisCache()
 chat_sessions = InMemoryChatSessionStore()
 metrics_service = InMemoryMetrics()
+video_downloads: dict[int, VideoProgress] = {}
 logger = logging.getLogger(__name__)
 
 
@@ -556,6 +562,95 @@ async def chat(
         context["chat_error"] = f"Unexpected error: {exc}"
     context["metrics"] = await metrics_service.snapshot()
     return templates.TemplateResponse("index.html", context)
+
+
+def validated_video_id(video_id: str) -> str:
+    if not VIDEO_ID_RE.fullmatch(video_id):
+        raise HTTPException(status_code=400, detail="ID video YouTube non valido.")
+    return video_id
+
+
+@app.get("/api/video/{video_id}/qualities")
+async def available_qualities(response: Response, video_id: str = Depends(validated_video_id)):
+    try:
+        qualities = await video_qualities(video_id)
+    except VideoDownloadError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    response.headers["Cache-Control"] = "private, max-age=300"
+    return {"qualities": qualities}
+
+
+async def video_source(
+    video_id: str = Depends(validated_video_id),
+    ticket: int | None = None,
+    quality: int | None = Query(default=None, gt=0, le=16384),
+):
+    progress = VideoProgress()
+    if ticket is not None:
+        if ticket in video_downloads:
+            raise HTTPException(status_code=409, detail="Download già avviato.")
+        video_downloads[ticket] = progress
+    try:
+        async with aclosing(stream_video(video_id, progress, quality)) as chunks:
+            yield chunks, progress
+    finally:
+        if progress.status != "done":
+            progress.status = "error"
+            progress.error = progress.error or "Download interrotto. Riprova."
+        if ticket is not None:
+            # A short download can finish before the page connects to the progress stream.
+            asyncio.get_running_loop().call_later(30, video_downloads.pop, ticket, None)
+
+
+@app.get("/api/video/progress/{ticket}")
+async def video_progress(ticket: int):
+    async def events():
+        # The browser starts the download and the progress request together.
+        for _ in range(50):
+            progress = video_downloads.get(ticket)
+            if progress is not None:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            yield ndjson_line({"status": "unavailable"})
+            return
+
+        while True:
+            snapshot = asdict(progress)
+            yield ndjson_line(snapshot)
+            if snapshot["status"] in {"done", "error"}:
+                return
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(
+        events(), media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/video/{video_id}.mp4", response_class=StreamingResponse)
+async def video_download(video_id: str, source=Depends(video_source)):
+    chunks, progress = source
+    try:
+        header = await anext(chunks)
+    except VideoDownloadError as exc:
+        progress.error = str(exc)
+        return PlainTextResponse(str(exc), status_code=503)
+
+    async def content():
+        yield header
+        async for chunk in chunks:
+            yield chunk
+
+    return StreamingResponse(
+        content(),
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": f'attachment; filename="video-{video_id}.mp4"',
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/transcript/{chat_id}.txt")

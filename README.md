@@ -6,6 +6,7 @@ Applicazione FastAPI + Jinja che:
 - genera riassunto con AI (Ollama o OpenAI)
 - offre una mini-chat sul transcript (max 3 messaggi utente)
 - permette download del transcript in `.txt`
+- scarica il video con audio in formato MP4 direttamente dall'anteprima
 - analizza un campione bilanciato dei commenti pubblici YouTube
 - espone metriche runtime e dashboard `/stats`
 
@@ -14,6 +15,9 @@ Applicazione FastAPI + Jinja che:
 - Python 3.10+
 - [Ollama](https://ollama.com/) in esecuzione locale
 - OpenAI API key
+- Per scaricare video, installa [FFmpeg](https://ffmpeg.org/download.html) e
+  [Deno](https://deno.com/) sul server e rendili disponibili nel `PATH` di
+  Uvicorn. `requirements.txt` include [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
 ## Setup
 
@@ -169,6 +173,35 @@ Route HTML:
 Comportamento:
 - se la sessione chat non esiste o e scaduta, viene mostrato errore in pagina
 - al quarto messaggio utente la richiesta viene rifiutata
+
+## Download video MP4
+
+Incolla un link YouTube e premi **Scarica** nell'anteprima. Puoi farlo anche
+senza generare il riassunto o se mancano i sottotitoli. Il menu accanto al
+pulsante mostra le risoluzioni disponibili e seleziona la massima per ogni
+nuovo video. Anche durante il caricamento dell'elenco puoi scaricare alla
+qualità massima.
+
+`GET /api/video/{video_id}/qualities` restituisce le risoluzioni in ordine
+decrescente, misurate sul lato corto anche per i video verticali. Il browser
+può conservare l'elenco per 5 minuti. Con `?quality=720` il download richiede
+esattamente 720p. Se ometti il parametro, Sumo sceglie la risoluzione più alta
+disponibile, poi privilegia il frame rate e l'HDR. FFmpeg unisce le tracce
+senza ricodificarle. Il video può quindi usare anche AV1 o VP9.
+
+`GET /video/{video_id}.mp4` invia `video-<video_id>.mp4` al browser in streaming.
+Il server non salva l'MP4 su disco. Ogni processo gestisce fino a quattro
+download contemporanei. Sono escluse le dirette in corso e i video senza un
+formato compatibile.
+
+La pagina associa al download un `ticket` casuale e riceve gli aggiornamenti
+NDJSON da `GET /api/video/progress/{ticket}`. La barra mostra la frazione di
+durata elaborata da FFmpeg e i MB inviati. Se manca la durata, mostra solo i
+MB. Il 100% indica che il server ha finito di inviare il file. Il browser
+gestisce il salvataggio sul dispositivo.
+
+Lo stato è in memoria e scade 30 secondi dopo la fine del trasferimento.
+Con più processi, instrada le due richieste allo stesso worker.
 
 ## Download transcript `.txt` (UI web)
 

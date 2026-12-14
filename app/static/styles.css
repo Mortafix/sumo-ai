@@ -265,7 +265,7 @@ input[type="url"]:focus {
     border-radius: 12px;
     background: var(--surface);
     display: grid;
-    grid-template-columns: 112px minmax(0, 1fr);
+    grid-template-columns: 112px minmax(0, 1fr) auto;
     gap: 10px;
     padding: 8px;
     align-items: center;
@@ -306,6 +306,163 @@ input[type="url"]:focus {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+.download-controls {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.quality-control {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+}
+
+#video-quality,
+#video-download {
+    font-size: 0.9rem;
+    font-weight: 600;
+}
+
+#video-quality {
+    display: block;
+    appearance: none;
+    font-family: inherit;
+    width: 100%;
+    min-width: 8.5rem;
+    padding-right: 32px;
+    color-scheme: dark;
+    cursor: pointer;
+}
+
+#video-quality:disabled {
+    cursor: default;
+    color: var(--muted);
+}
+
+.quality-control i {
+    position: absolute;
+    right: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--icon);
+    font-size: 0.75rem;
+    pointer-events: none;
+}
+
+#video-quality[aria-busy] + i::before {
+    content: "";
+    display: block;
+    width: 12px;
+    height: 12px;
+    border: 2px solid var(--border);
+    border-top-color: var(--text);
+    border-radius: 50%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    #video-quality[aria-busy] + i::before {
+        animation: spin 0.95s linear infinite;
+    }
+}
+
+#quality-error {
+    grid-column: 1 / -1;
+    color: var(--muted);
+    font-size: 0.86rem;
+}
+
+#retry-qualities {
+    color: var(--text);
+    font: inherit;
+    background: none;
+    border: 0;
+    cursor: pointer;
+    text-decoration: underline;
+    padding: 5px;
+}
+
+#video-quality:focus-visible,
+#video-download:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+}
+
+#video-download-error {
+    grid-column: 1 / -1;
+    margin: 0;
+    font-size: 0.9rem;
+}
+
+.download-progress {
+    grid-column: 1 / -1;
+    padding: 0 4px 4px;
+}
+
+.download-progress-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 12px;
+    margin-bottom: 7px;
+    font-size: 0.86rem;
+    color: var(--muted);
+}
+
+#download-amount {
+    color: var(--text);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+#download-bar {
+    height: 7px;
+    overflow: hidden;
+    border-radius: 6px;
+    background: var(--bg-end);
+}
+
+#download-bar::before {
+    content: "";
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: #a5b4fc;
+    transform-origin: left center;
+    transform: scaleX(var(--progress, 0%));
+    transition: transform 0.4s linear;
+}
+
+#download-bar:not([aria-valuenow])::before {
+    transform: translateX(0) scaleX(0.35);
+    transition: none;
+    animation: preparing-video 1.4s ease-in-out infinite alternate;
+}
+
+#download-bar[aria-valuenow="100"]::before {
+    background: #5cf0b0;
+}
+
+@keyframes preparing-video {
+    to {
+        transform: translateX(65%) scaleX(0.35);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #video-download {
+        transition: none;
+        transform: none;
+    }
+
+    #download-bar::before,
+    #download-bar:not([aria-valuenow])::before {
+        transition: none;
+        animation: none;
+    }
 }
 
 .mode-group {
@@ -942,6 +1099,20 @@ input[type="url"]:focus {
         padding: 20px;
     }
 
+    .url-preview {
+        grid-template-columns: 112px minmax(0, 1fr);
+    }
+
+    .download-controls {
+        grid-column: 1 / -1;
+    }
+
+    #video-quality,
+    #video-download {
+        min-width: 0;
+        min-height: 44px;
+    }
+
     .kpi-grid {
         grid-template-columns: 1fr;
     }
@@ -994,6 +1165,37 @@ input[type="url"]:focus {
 
     .transcript-content {
         max-height: 55vh;
+    }
+}
+
+@media (max-width: 460px) {
+    .download-progress-info {
+        flex-direction: column;
+    }
+
+    #download-amount:empty {
+        display: none;
+    }
+}
+
+@media (max-width: 370px) {
+    .download-controls {
+        gap: 5px;
+    }
+
+    #video-quality,
+    #video-download {
+        font-size: 0.84rem;
+        padding-inline: 8px;
+        gap: 5px;
+    }
+
+    #video-quality {
+        padding-right: 24px;
+    }
+
+    .quality-control i {
+        right: 8px;
     }
 }
 

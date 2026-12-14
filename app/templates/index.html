@@ -34,11 +34,36 @@
                     <input id="url" name="url" type="url" placeholder="https://www.youtube.com/watch?v=..." value="{{ url }}" required />
                 </div>
                 <aside id="url-preview" class="url-preview" aria-live="polite" hidden>
-                    <img id="url-preview-image" class="url-preview-image" alt="Copertina video YouTube" loading="lazy" />
+                    <img id="url-preview-image" class="url-preview-image" src="/static/meta/social-card.png" alt="Copertina video YouTube" loading="lazy" />
                     <div class="url-preview-text">
                         <p id="url-preview-title" class="url-preview-title">Video YouTube</p>
                         <p id="url-preview-channel" class="url-preview-channel">Canale YouTube</p>
                     </div>
+                    <div class="download-controls">
+                        <div class="quality-control">
+                            <select id="video-quality" class="ghost-link" aria-label="Qualità video" disabled>
+                                <option value="">Massima</option>
+                            </select>
+                            <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+                        </div>
+                        <button id="video-download" class="ghost-link ghost-button result-action-link" type="button">
+                            <i class="fa-solid fa-download fa-ui" aria-hidden="true"></i>
+                            <span>Scarica</span>
+                        </button>
+                    </div>
+                    <div id="quality-error" hidden>
+                        Elenco qualità non disponibile.
+                        <button type="button" id="retry-qualities">Riprova</button>
+                    </div>
+                    <div class="download-progress" id="video-download-progress" aria-live="off" hidden>
+                        <div class="download-progress-info">
+                            <span id="download-status" role="status"></span>
+                            <span id="download-amount"></span>
+                        </div>
+                        <div id="download-bar" role="progressbar" aria-label="Download del video"
+                             aria-valuemin="0" aria-valuemax="100"></div>
+                    </div>
+                    <p id="video-download-error" class="message error" hidden></p>
                 </aside>
                 <fieldset class="mode-group">
                     <label class="mode-option">
@@ -256,6 +281,14 @@
         const previewImage = document.getElementById("url-preview-image");
         const previewTitle = document.getElementById("url-preview-title");
         const previewChannel = document.getElementById("url-preview-channel");
+        const downloadButton = document.getElementById("video-download");
+        const qualitySelect = document.getElementById("video-quality");
+        const qualityError = document.getElementById("quality-error");
+        const downloadError = document.getElementById("video-download-error");
+        const downloadProgress = document.getElementById("video-download-progress");
+        const downloadBar = document.getElementById("download-bar");
+        const downloadStatus = document.getElementById("download-status");
+        const downloadAmount = document.getElementById("download-amount");
 
         const supportsStreaming = Boolean(
             window.fetch &&
@@ -263,7 +296,9 @@
             window.TextDecoder
         );
 
-        let previewToken = 0;
+        let previewVideoId = null;
+        let qualityRequest = null;
+        let stopTrackingDownload = null;
         let isSubmitting = false;
         let isChatSubmitting = false;
 
@@ -329,18 +364,182 @@
             return null;
         };
 
+        const loadQualities = async (videoId) => {
+            qualityRequest?.abort();
+            qualityError.hidden = true;
+            qualitySelect.disabled = true;
+            qualitySelect.replaceChildren(new Option("Massima", ""));
+            if (!videoId) {
+                qualitySelect.removeAttribute("aria-busy");
+                return;
+            }
+
+            const controller = new AbortController();
+            qualityRequest = controller;
+            qualitySelect.setAttribute("aria-busy", "true");
+            try {
+                const response = await fetch(`/api/video/${videoId}/qualities`, { signal: controller.signal });
+                if (!response.ok) {
+                    throw new Error();
+                }
+                const { qualities } = await response.json();
+                if (controller.signal.aborted) {
+                    return;
+                }
+                if (!qualities.length) {
+                    throw new Error();
+                }
+                qualitySelect.options[0].text = `${qualities[0]}p (max)`;
+                for (const quality of qualities.slice(1)) {
+                    qualitySelect.add(new Option(`${quality}p`, quality));
+                }
+            } catch (_err) {
+                if (!controller.signal.aborted) {
+                    qualityError.hidden = false;
+                }
+            } finally {
+                if (!controller.signal.aborted) {
+                    qualitySelect.removeAttribute("aria-busy");
+                    qualitySelect.disabled = downloadButton.disabled || qualitySelect.length < 2;
+                }
+            }
+        };
+
+        document.getElementById("retry-qualities").addEventListener("click", () => loadQualities(previewVideoId));
+        qualitySelect.addEventListener("change", () => {
+            downloadProgress.hidden = true;
+            downloadError.hidden = true;
+        });
+
+        const showDownloadProgress = ({ status, resolution, percent, bytes_sent }) => {
+            const preparing = qualitySelect.value ? `Preparazione a ${qualitySelect.value}p…` : "Scelta della qualità migliore…";
+            const label = status === "preparing" ? preparing
+                : status === "done" ? "Download completato" : "Download in corso";
+            const text = resolution ? `${label} · ${resolution}` : label;
+            if (downloadStatus.textContent !== text) {
+                downloadStatus.textContent = text;
+            }
+            const amount = [];
+            if (bytes_sent) {
+                const mb = (bytes_sent / 1e6).toLocaleString("it-IT", { maximumFractionDigits: 1 });
+                amount.push(`${mb} MB`);
+            }
+            if (Number.isFinite(percent)) {
+                amount.push(`${percent}%`);
+                downloadBar.setAttribute("aria-valuenow", percent);
+                downloadBar.style.setProperty("--progress", `${percent}%`);
+            } else {
+                downloadBar.removeAttribute("aria-valuenow");
+            }
+            downloadAmount.textContent = amount.join(" · ");
+            downloadProgress.hidden = false;
+        };
+
+        downloadButton.addEventListener("click", async () => {
+            const videoId = extractVideoId(urlInput.value);
+            if (!videoId || videoId !== previewVideoId || downloadButton.disabled) {
+                return;
+            }
+
+            downloadError.hidden = true;
+            downloadButton.disabled = true;
+            qualitySelect.disabled = true;
+            downloadButton.classList.add("is-busy");
+            showDownloadProgress({ status: "preparing" });
+
+            // The browser streams the MP4 to disk. Only progress data passes through JS.
+            const frame = document.createElement("iframe");
+            frame.hidden = true;
+            const ticket = crypto.getRandomValues(new Uint32Array(4)).join("");
+            const controller = new AbortController();
+            let timer;
+            const finish = (error = "") => {
+                if (controller.signal.aborted) {
+                    return;
+                }
+                controller.abort();
+                window.clearTimeout(timer);
+                frame.remove();
+                stopTrackingDownload = null;
+                downloadButton.disabled = false;
+                qualitySelect.disabled = qualitySelect.length < 2;
+                downloadButton.classList.remove("is-busy");
+                downloadError.textContent = error;
+                downloadError.hidden = !error;
+                downloadProgress.hidden = Boolean(error);
+            };
+            const lostProgress = () => finish("Avanzamento non disponibile. Controlla i download del browser.");
+            const resetTimeout = () => {
+                window.clearTimeout(timer);
+                timer = window.setTimeout(lostProgress, 65000);
+            };
+            resetTimeout();
+            stopTrackingDownload = finish;
+            frame.onload = () => {
+                const doc = frame.contentDocument;
+                const detail = doc?.contentType === "text/plain" && doc.body.textContent.trim();
+                finish(detail || "Impossibile scaricare il video. Riprova tra poco.");
+            };
+            const params = new URLSearchParams({ ticket });
+            if (qualitySelect.value) {
+                params.set("quality", qualitySelect.value);
+            }
+            frame.src = `/video/${videoId}.mp4?${params}`;
+            document.body.append(frame);
+
+            try {
+                const response = await fetch(`/api/video/progress/${ticket}`, { signal: controller.signal });
+                if (!response.ok) {
+                    throw new Error();
+                }
+                await consumeNdjson(response, (event) => {
+                    if (controller.signal.aborted || event.status === "unavailable") {
+                        return;
+                    }
+                    resetTimeout();
+                    if (event.status === "error") {
+                        finish(event.error);
+                        return;
+                    }
+                    showDownloadProgress(event);
+                    if (event.status === "done") {
+                        finish();
+                    }
+                });
+            } catch (_err) {
+                // Keep the native download alive if the progress stream drops.
+            }
+            if (!controller.signal.aborted) {
+                downloadStatus.textContent = "Controlla i download del browser.";
+            }
+        });
+
+        const fallbackImage = previewImage.src;
+        previewImage.addEventListener("error", () => {
+            if (previewImage.src !== fallbackImage) {
+                previewImage.src = fallbackImage;
+            }
+        });
+
         const updatePreview = async () => {
             if (!urlInput || !previewImage || !previewTitle || !previewChannel) {
                 return;
             }
 
             const videoId = extractVideoId(urlInput.value);
+            if (videoId === previewVideoId) {
+                return;
+            }
+            previewVideoId = videoId;
+            stopTrackingDownload?.();
+            downloadProgress.hidden = true;
+            downloadError.hidden = true;
+            loadQualities(videoId);
             if (!videoId) {
                 hidePreview();
                 return;
             }
 
-            const currentToken = ++previewToken;
             const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
             showPreview();
 
@@ -356,28 +555,20 @@
                 }
 
                 const data = await response.json();
-                if (currentToken !== previewToken) {
+                if (videoId !== previewVideoId) {
                     return;
                 }
 
                 previewTitle.textContent = data.title || "Video YouTube";
                 previewChannel.textContent = data.author_name || "Canale YouTube";
             } catch (_err) {
-                if (currentToken !== previewToken) {
+                if (videoId !== previewVideoId) {
                     return;
                 }
 
                 previewTitle.textContent = "Video YouTube";
                 previewChannel.textContent = `ID: ${videoId}`;
             }
-        };
-
-        const debounce = (fn, delayMs) => {
-            let timer;
-            return (...args) => {
-                clearTimeout(timer);
-                timer = window.setTimeout(() => fn(...args), delayMs);
-            };
         };
 
         const applyLoadingState = () => {
@@ -1438,12 +1629,8 @@
         bindCopyButtons(document);
 
         if (urlInput) {
-            const debouncedUpdate = debounce(updatePreview, 220);
-            urlInput.addEventListener("input", debouncedUpdate);
+            urlInput.addEventListener("input", updatePreview);
             urlInput.addEventListener("change", updatePreview);
-            urlInput.addEventListener("paste", () => {
-                window.setTimeout(updatePreview, 0);
-            });
             updatePreview();
         }
 
